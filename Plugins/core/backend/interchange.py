@@ -20,8 +20,8 @@ from typing import Any
 
 from .errors import ConflictError, PermissionDeniedError, ValidationError
 from .json_codec import dumps, loads
-from .managed_files import ManagedFileService, safe_relative_path, sha256_file
-from .repositories import _execute, _fetchone, _json_placeholder, _placeholder, now_text
+from .managed_files import ManagedFileService, safe_relative_path, sha256_file, storage_entries
+from .repositories import _execute, _fetchall, _fetchone, _json_placeholder, _placeholder, now_text
 from .schema import SCHEMA_LOCK
 
 
@@ -128,10 +128,17 @@ class InterchangeService:
         *,
         package_id: str | None = None,
         created_at: str | None = None,
+        include_user_accounts: bool = False,
     ) -> Path:
         with self._maintenance(snapshot=self._is_shared()):
             snapshot = self._load_core()
             domain_rows = self.backend.records.list_all() if hasattr(self.backend.records, "list_all") else {}
+            if not include_user_accounts:
+                security = domain_rows.get("security")
+                if isinstance(security, dict):
+                    security.pop("users", None)
+                    if not security:
+                        domain_rows.pop("security", None)
             documents = self.managed_files.export_records()
         return self._export_package(target, package_id, created_at, snapshot, domain_rows, documents)
 
@@ -268,6 +275,7 @@ class InterchangeService:
                     data = archive.read(record_name)
                     if _sha256_bytes(data) != expected.get("sha256"):
                         errors.append(f"Checksum mismatch: {record_name}")
+                self._domain_record_keys(archive)
                 managed_ids = set()
                 managed_paths = set()
                 for entry in manifest.get("managed_files", []):
@@ -330,13 +338,24 @@ class InterchangeService:
             preview = self.preview(staged)
             if not preview.valid:
                 return preview
+            with zipfile.ZipFile(staged) as archive:
+                domain_record_keys = self._domain_record_keys(archive)
+                manifest = json.loads(archive.read("manifest.json"))
+            if self._is_shared() and ("security", "users") in domain_record_keys:
+                raise ValidationError(
+                    "Shared application-data transfer cannot contain Master Track accounts; "
+                    "transfer accounts through the separate account-transfer operation."
+                )
             package_hash = sha256_file(staged)
             receipt = f"interchange-package:{preview.package_id}"
             with request() as (connection, _actor):
-                if self._check_import_target(connection, receipt, package_hash, require_empty):
+                if self._check_import_target(
+                    connection, receipt, package_hash, require_empty,
+                    domain_record_keys=domain_record_keys,
+                    managed_file_count=len(manifest.get("managed_files", [])),
+                ):
                     return preview
             with zipfile.ZipFile(staged) as archive:
-                manifest = json.loads(archive.read("manifest.json"))
                 prepared = []
                 for index, entry in enumerate(manifest.get("managed_files", [])):
                     payload = folder / str(index)
@@ -349,7 +368,11 @@ class InterchangeService:
                     prepared.append((intent, attempt))
                 operations = self.managed_files.operations
                 with request() as (connection, actor):
-                    if self._check_import_target(connection, receipt, package_hash, require_empty):
+                    if self._check_import_target(
+                        connection, receipt, package_hash, require_empty,
+                        domain_record_keys=domain_record_keys,
+                        managed_file_count=len(manifest.get("managed_files", [])),
+                    ):
                         results = [None] * len(prepared)
                     else:
                         with self.backend._allow_core_configuration_writes():
@@ -363,7 +386,37 @@ class InterchangeService:
                     operations.discard_redundant_attempt(intent, attempt, request, result=result)
             return preview
 
-    def _check_import_target(self, connection, receipt, package_hash, require_empty):
+    @staticmethod
+    def _domain_record_keys(archive):
+        keys = set()
+        for line in archive.read("records/domain.jsonl").decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if (not isinstance(record, dict) or record.get("type") != "domain_record"
+                    or not isinstance(record.get("namespace"), str) or not record["namespace"].strip()
+                    or not isinstance(record.get("record_id"), str) or not record["record_id"].strip()):
+                raise ValidationError("Interchange contains an invalid domain-record identity.")
+            key = (record["namespace"], record["record_id"])
+            if key in keys:
+                raise ValidationError("Interchange contains a duplicate domain-record identity.")
+            keys.add(key)
+        return keys
+
+    def _managed_storage_has_payloads(self):
+        for category, child in (("document", "documents"), ("config-asset", "config-assets")):
+            if self.managed_files.storage_client is not None:
+                entries = self.managed_files.storage_client.list_entries(child)
+            else:
+                entries = storage_entries(self.managed_files._root_for(category))
+            if any(kind in {"file", "unsafe"} for _path, kind in entries):
+                return True
+        return False
+
+    def _check_import_target(
+        self, connection, receipt, package_hash, require_empty, *,
+        domain_record_keys=(), managed_file_count=0,
+    ):
         mark = _placeholder(self.backend.adapter)
         previous = _fetchone(connection, f"SELECT value_json FROM installation WHERE key={mark}", (receipt,))
         if previous is not None:
@@ -375,9 +428,39 @@ class InterchangeService:
             raise ConflictError("The interchange package ID was already used for different content.")
         if require_empty:
             existing = self._load_core()
-            if (existing.get("animals") or existing.get("archived_animals")
-                    or self.backend.records.namespace_names() or self.managed_files.list_active()):
-                raise ConflictError("Interchange import requires an empty backend.")
+            if existing.get("animals") or existing.get("archived_animals"):
+                raise ConflictError("Interchange import requires empty Core animal tables.")
+            core_rows = _fetchone(connection, """
+                SELECT (SELECT COUNT(*) FROM animals)
+                     + (SELECT COUNT(*) FROM measurements)
+                     + (SELECT COUNT(*) FROM animal_events) AS total
+            """)
+            if int(core_rows["total"] or 0):
+                raise ConflictError(
+                    "Interchange import requires empty Core animal, measurement, and event tables."
+                )
+            mark = _placeholder(self.backend.adapter)
+            settings_row = _fetchone(
+                connection, f"SELECT key FROM installation WHERE key={mark}", ("core.settings",)
+            )
+            if settings_row is not None:
+                raise ConflictError("Interchange import requires an empty Core settings target.")
+            current_keys = {
+                (str(row["namespace"]), str(row["record_id"]))
+                for row in _fetchall(connection, "SELECT namespace,record_id FROM domain_records")
+            }
+            collisions = current_keys.intersection(domain_record_keys)
+            if collisions:
+                rendered = ", ".join(f"{namespace}/{record_id}" for namespace, record_id in sorted(collisions))
+                raise ConflictError("Interchange target records already exist: " + rendered)
+            if managed_file_count:
+                counts = _fetchone(connection, """
+                    SELECT (SELECT COUNT(*) FROM managed_files)
+                         + (SELECT COUNT(*) FROM document_operations)
+                         + (SELECT COUNT(*) FROM document_publish_attempts) AS total
+                """)
+                if int(counts["total"] or 0) or self._managed_storage_has_payloads():
+                    raise ConflictError("Interchange import requires an empty managed-file target.")
         return False
 
     def _import_records(self, archive):
@@ -406,7 +489,7 @@ class InterchangeService:
         package_id: str | None = None,
     ) -> ImportPreview:
         """Export this backend, preview it, and import it atomically into target."""
-        package = self.export_package(package_path, package_id=package_id)
+        package = self.export_package(package_path, package_id=package_id, include_user_accounts=False)
         preview = target_backend.interchange.preview(package)
         if not preview.valid:
             return preview

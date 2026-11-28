@@ -268,7 +268,10 @@ class UserAccountCommands:
         with self._mutation(context) as (connection, actor, allowed, accounts, revision):
             _require(allowed, "master.edit_users")
             target = self._target(accounts, username)
-            candidate = dict(target, password_hash=password_hash, salt=salt, must_change_password=bool(must_change))
+            from Plugins.Master_Track.auth import PASSWORD_SCHEME
+            candidate = dict(target, password_hash=password_hash, salt=salt,
+                             password_hash_scheme=PASSWORD_SCHEME,
+                             must_change_password=bool(must_change))
             rows = [candidate if row is target else row for row in accounts]
             return self._commit(connection, context, actor, accounts, rows, revision,
                                 operation="user_password_reset", changes=("credentials",))
@@ -282,12 +285,16 @@ class UserAccountCommands:
         with self._mutation(context, allow_password_change=True) as (connection, actor, _, accounts, revision):
             target = self._target(accounts, actor["username"])
             try:
-                verified = verify_password(previous, target["password_hash"], target["salt"])
+                verified = verify_password(
+                    previous, target["password_hash"], target["salt"], target.get("password_hash_scheme")
+                )
             except (KeyError, TypeError, ValueError):
                 verified = False
             if not verified:
                 raise AuthenticationError("The current password is not correct.")
-            candidate = dict(target, password_hash=password_hash, salt=salt, must_change_password=False)
+            from Plugins.Master_Track.auth import PASSWORD_SCHEME
+            candidate = dict(target, password_hash=password_hash, salt=salt,
+                             password_hash_scheme=PASSWORD_SCHEME, must_change_password=False)
             rows = [candidate if row is target else row for row in accounts]
             return self._commit(connection, context, actor, accounts, rows, revision, operation="user_password_changed",
                                 changes=("credentials",), allow_password_change=True)

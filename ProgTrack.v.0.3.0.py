@@ -5375,7 +5375,7 @@ class ProgTrackApp(QtWidgets.QMainWindow):
         with catalog.open(encoding="utf-8") as handle:
             messages = json.load(handle)
         prompt = QMessageBox(self)
-        prompt.setIcon(QMessageBox.Icon.Question)
+        _set_shared_icon(prompt, "question")
         prompt.setWindowTitle(messages["backend.demo_seed.title"])
         prompt.setText(messages["backend.demo_seed.prompt"])
         yes = prompt.addButton(messages["backend.demo_seed.yes"], QMessageBox.ButtonRole.YesRole)

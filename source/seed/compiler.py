@@ -130,7 +130,10 @@ def compile_to(output_dir: Path, *, check: bool = False) -> dict[str, Any]:
                 for (namespace, record_id), payload in sorted(bundle.domains.items()):
                     backend.records.put(namespace, record_id, payload)
             backend.save_core_data(bundle.core)
-            backend.interchange.export_package(package, package_id=SEED_PACKAGE_ID, created_at=SEED_CREATED)
+            backend.interchange.export_package(
+                package, package_id=SEED_PACKAGE_ID, created_at=SEED_CREATED,
+                include_user_accounts=True,
+            )
             preview = backend.interchange.preview(package)
             if not preview.valid:
                 raise ValueError("Exported seed failed interchange validation: " + "; ".join(preview.errors))

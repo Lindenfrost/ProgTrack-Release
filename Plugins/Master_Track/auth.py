@@ -22,6 +22,8 @@ from .permissions import (
 from Plugins.core.backend.errors import PermissionDeniedError, SessionRevokedError
 
 logger = logging.getLogger(__name__)
+PASSWORD_SCHEME = "pbkdf2_sha256_260000"
+_PASSWORD_ITERATIONS = 260_000
 
 
 # ---------------------------------------------------------------------------
@@ -32,13 +34,15 @@ def hash_password(password: str, salt: Optional[bytes] = None) -> tuple[str, str
     """Return (hex-hash, hex-salt) for *password*."""
     if salt is None:
         salt = os.urandom(16)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 260_000)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS)
     return h.hex(), salt.hex()
 
 
-def verify_password(password: str, stored_hash: str, stored_salt: str) -> bool:
+def verify_password(password: str, stored_hash: str, stored_salt: str, scheme: str | None = None) -> bool:
+    if scheme not in (None, PASSWORD_SCHEME):
+        return False
     salt = bytes.fromhex(stored_salt)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 260_000)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS)
     return hmac.compare_digest(h.hex(), stored_hash)
 
 
@@ -382,7 +386,7 @@ class UserDB:
         user = self.get_user(username)
         if not user:
             return None
-        if verify_password(password, user["password_hash"], user["salt"]):
+        if verify_password(password, user["password_hash"], user["salt"], user.get("password_hash_scheme")):
             return user
         return None
 
@@ -401,6 +405,7 @@ def build_user_record(
         "permissions": {"granted": [], "revoked": []},
         "password_hash": pw_hash,
         "salt": salt,
+        "password_hash_scheme": PASSWORD_SCHEME,
         "created_at": date.today().isoformat(),
         "last_login": None,
         "must_change_password": role != "lord",

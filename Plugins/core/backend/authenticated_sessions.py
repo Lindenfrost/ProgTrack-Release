@@ -156,7 +156,9 @@ class AuthenticatedSessionService:
             accounts, revision = self._catalogue(connection, lock=" FOR UPDATE")
             account = self._account(accounts, username)
             try:
-                valid = account is not None and verify_password(password, account["password_hash"], account["salt"])
+                valid = account is not None and verify_password(
+                    password, account["password_hash"], account["salt"], account.get("password_hash_scheme")
+                )
             except (KeyError, TypeError, ValueError):
                 valid = False
             if not valid:

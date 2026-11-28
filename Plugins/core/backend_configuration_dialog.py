@@ -13,6 +13,7 @@ from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl, p
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -85,6 +86,60 @@ class _ProfileScrollArea(QScrollArea):
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt API name
         hint = super().sizeHint()
         return QSize(max(840, hint.width()), hint.height())
+
+
+class AccountTransferSelectionDialog(QDialog):
+    """Choose local Master Track accounts; the local Lord is mandatory."""
+
+    def __init__(self, accounts, lord_username: str, text, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(text("backend.account_transfer.select.title", "Select accounts to transfer"))
+        self.setMinimumSize(520, 360)
+        layout = QVBoxLayout(self)
+        prompt = QLabel(text(
+            "backend.account_transfer.select.prompt",
+            "Select the Master Track accounts to copy to the empty Shared database. The active local Lord is required.",
+        ), self)
+        prompt.setWordWrap(True)
+        layout.addWidget(prompt)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        content = QWidget(scroll)
+        rows = QVBoxLayout(content)
+        self._checks: list[tuple[str, QCheckBox]] = []
+        lord_key = lord_username.casefold()
+        for account in sorted(accounts, key=lambda row: str(row.get("username") or "").casefold()):
+            username = str(account.get("username") or "")
+            if not username:
+                continue
+            display = str(account.get("display_name") or username)
+            role = str(account.get("role") or "user")
+            unit = str(account.get("unit") or "")
+            detail = f"{display} ({username}) — {role}" + (f" — {unit}" if unit else "")
+            check = QCheckBox(detail, content)
+            required = username.casefold() == lord_key
+            check.setChecked(required)
+            check.setEnabled(not required)
+            if required:
+                check.setToolTip(text(
+                    "backend.account_transfer.select.lord",
+                    "Required: this active local Lord becomes the first Shared account.",
+                ))
+            rows.addWidget(check)
+            self._checks.append((username, check))
+        rows.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_usernames(self) -> set[str]:
+        return {username for username, check in self._checks if check.isChecked()}
 
 
 class BackendConfigurationDialog(QDialog):
@@ -693,6 +748,14 @@ class BackendConfigurationDialog(QDialog):
         migration_row.addWidget(migrate_browse)
         migration_row.addWidget(self.pg_migrate_sqlite)
         layout.addLayout(migration_row)
+        self.pg_transfer_accounts = QPushButton(
+            self._text(
+                "backend.postgresql.transfer_accounts",
+                "Transfer local Master Track accounts to selected database",
+            )
+        )
+        self.pg_transfer_accounts.clicked.connect(self._transfer_local_accounts)
+        layout.addWidget(self.pg_transfer_accounts)
         # PostgreSQL has more controls than a highly scaled laptop display can
         # show at once.  Keep the profile's natural size hint for normal
         # displays, but provide a viewport so no connection/certificate/admin
@@ -762,6 +825,7 @@ class BackendConfigurationDialog(QDialog):
             "restore": "Restore database backup",
             "delete": "Delete database",
             "transfer": "Transfer SQLite data to PostgreSQL",
+            "account_transfer": "Transfer local Master Track accounts to PostgreSQL",
         }
         service = self._admin_service()
         prompt = BackendAdminAuthorizationDialog(
@@ -826,6 +890,16 @@ class BackendConfigurationDialog(QDialog):
         self.pg_create_database.setEnabled(usable)
         self.test_button.setEnabled(has_choice and self._staged_storage_request is None)
         self.pg_migrate_sqlite.setEnabled(has_choice)
+        local_account_source = (
+            self.backend is not None
+            and getattr(getattr(self.backend, "adapter", None), "dialect", None) == "sqlite"
+            and self.managed_session is not None
+            and callable(self.validate_admin_initiator)
+        )
+        self.pg_transfer_accounts.setVisible(local_account_source)
+        self.pg_transfer_accounts.setEnabled(
+            local_account_source and has_choice and self._staged_storage_request is None
+        )
         self.pg_use_database.setEnabled(usable and row is not None and self.pg_database.findData(row.name) >= 0)
         for button in (self.pg_archive_database, self.pg_backup_database, self.pg_restore_database, self.pg_delete_database):
             button.setEnabled(usable and row is not None)
@@ -1207,7 +1281,7 @@ class BackendConfigurationDialog(QDialog):
                 package_path = Path(folder) / "transfer.ptdb"
                 current_path = getattr(self.backend.paths, "database_path", None)
                 if current_path is not None and Path(current_path).resolve() == source_path.resolve():
-                    self.backend.interchange.export_package(package_path)
+                    self.backend.interchange.export_package(package_path, include_user_accounts=False)
                     preview = self.backend.interchange.preview(package_path)
                 else:
                     copy_path = Path(folder) / "source.sqlite3"
@@ -1223,7 +1297,7 @@ class BackendConfigurationDialog(QDialog):
                         managed_documents=source_managed / "documents", managed_config_assets=source_managed / "config-assets",
                     )
                     with closing(ProgTrackBackend(source_paths, acquire_process_lock=False, create_managed_roots=False)) as backend:
-                        backend.interchange.export_package(package_path)
+                        backend.interchange.export_package(package_path, include_user_accounts=False)
                         preview = backend.interchange.preview(package_path)
                 if not preview.valid:
                     raise BackendError("Invalid canonical transfer package.")
@@ -1256,6 +1330,152 @@ class BackendConfigurationDialog(QDialog):
                 self._text("backend.postgresql.migration.failed.title", "Transfer failed"),
                 document_error(self.messages, error) if isinstance(error, (DocumentPublicationError, ManagedStorageUnavailable))
                 else self._text("backend.admin.transfer_source_failed", "The local SQLite source could not be read or the transfer package could not be verified."),
+            )
+
+    def _transfer_local_accounts(self) -> None:
+        """Explicitly copy selected local accounts into an empty Shared catalogue."""
+        from .backend.account_transfer import build_account_transfer_bundle
+        from .backend.errors import PermissionDeniedError, ValidationError
+
+        target = self._selected_pg_database()
+        if not target or self.backend is None or self.managed_session is None:
+            return
+        if getattr(getattr(self.backend, "adapter", None), "dialect", None) != "sqlite":
+            QMessageBox.warning(
+                self,
+                self._text("backend.account_transfer.title", "Transfer Master Track accounts"),
+                self._text(
+                    "backend.account_transfer.local_required",
+                    "Account transfer must start from the authenticated local SQLite session before restarting into Shared PostgreSQL.",
+                ),
+            )
+            return
+
+        title = self._text("backend.account_transfer.title", "Transfer Master Track accounts")
+        try:
+            sessions = self.backend.authenticated_sessions
+            with self.backend.adapter.transaction() as connection:
+                actor = sessions.require(connection, self.managed_session)
+                if actor.get("role") != "lord":
+                    raise PermissionDeniedError("Only the active local Lord may initiate this account transfer.")
+                accounts, _revision = sessions._catalogue(connection)
+                allowed = sessions.effective_permissions(connection, actor)
+            if callable(self.validate_admin_initiator):
+                validated_actor = self.validate_admin_initiator()
+                if not validated_actor or validated_actor.casefold() != actor["username"].casefold():
+                    raise PermissionDeniedError("The initiating local Lord session is no longer valid.")
+
+            dialog = AccountTransferSelectionDialog(
+                accounts, actor["username"], self._text, self,
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            bundle = build_account_transfer_bundle(
+                accounts,
+                dialog.selected_usernames(),
+                local_lord_username=actor["username"],
+            )
+
+            required = {"master.create_users"}
+            for account in bundle.accounts:
+                if account.get("role") != "user":
+                    required.add("master.assign_primary_role")
+                if account.get("jobs"):
+                    required.add("master.assign_jobs")
+                direct = account.get("permissions") or {}
+                if direct.get("granted"):
+                    required.add("master.grant_direct_permissions")
+                if direct.get("revoked"):
+                    required.add("master.revoke_direct_permissions")
+                if (
+                    account.get("active", True) is not True
+                    or any(account.get(flag) for flag in ("disabled", "archived", "blocked"))
+                ):
+                    required.add("master.edit_users")
+            missing = sorted(permission for permission in required if "*" not in allowed and permission not in allowed)
+            if missing:
+                raise PermissionDeniedError(
+                    "The initiating local account lacks the permissions needed to transfer these accounts: "
+                    + ", ".join(missing)
+                )
+
+            service = self._admin_service()
+            preview = service.preview_account_transfer(
+                bundle.accounts,
+                database=target,
+                password_reset_required=bundle.password_reset_required,
+                runtime_password=self._password(),
+            )
+            if not preview.valid:
+                details = "\n".join(f"• {error}" for error in preview.errors)
+                QMessageBox.warning(
+                    self,
+                    self._text("backend.account_transfer.preview.title", "Account-transfer preflight"),
+                    self._text(
+                        "backend.account_transfer.preview.failed",
+                        "The complete destination account write set is not ready. No accounts were transferred.\n\n{details}",
+                    ).format(details=details),
+                )
+                return
+
+            reset_names = ", ".join(bundle.password_reset_required) or self._text(
+                "backend.account_transfer.none", "None",
+            )
+            account_names = ", ".join(preview.usernames)
+            answer = QMessageBox.question(
+                self,
+                self._text("backend.account_transfer.confirm.title", "Confirm account transfer"),
+                self._text(
+                    "backend.account_transfer.confirm",
+                    "Source local Lord: {source}\nTarget Shared database: {target}\nAccounts: {accounts}\n"
+                    "Accounts requiring a password reset by a Shared account administrator: {resets}\n\n"
+                    "Copy these accounts and their existing assignments into the empty Shared account catalogue? The local database will remain unchanged.",
+                ).format(
+                    source=actor["username"], target=target, accounts=account_names, resets=reset_names,
+                ),
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+            success, result = self._admin_action(
+                "account_transfer",
+                target,
+                lambda admin, operation: admin.transfer_accounts(
+                    bundle.accounts,
+                    database=target,
+                    operation=operation,
+                    password_reset_required=bundle.password_reset_required,
+                    runtime_password=self._password(),
+                ),
+            )
+            if success:
+                QMessageBox.information(
+                    self,
+                    self._text("backend.account_transfer.success.title", "Account transfer complete"),
+                    self._text(
+                        "backend.account_transfer.success",
+                        "Transferred {count} accounts to {target}. The local source is unchanged. Password resets required: {resets}",
+                    ).format(
+                        count=len(result.usernames), target=target,
+                        resets=reset_names,
+                    ),
+                )
+        except (BackendError, PermissionDeniedError, ValidationError) as error:
+            message = (
+                self._text(
+                    "backend.account_transfer.permission_failed",
+                    "Your local account does not have the Master Track permissions required to transfer these accounts.",
+                )
+                if isinstance(error, PermissionDeniedError)
+                else self._text(
+                    "backend.account_transfer.failed",
+                    "Account transfer could not be prepared. No accounts were transferred.\n\n{error}",
+                ).format(error=error)
+            )
+            QMessageBox.warning(
+                self,
+                title,
+                message,
             )
 
     def _load(self) -> None:

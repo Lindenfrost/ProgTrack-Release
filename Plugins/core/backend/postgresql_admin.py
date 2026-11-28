@@ -35,7 +35,13 @@ from ..backend_configuration import (
 )
 from .errors import BackendConfigurationError, BackendError, ConflictError, PermissionDeniedError, ValidationError
 from .managed_files import ManagedFileService, safe_relative_path, sha256_file
+from .json_codec import dumps, loads
 from .schema import SCHEMA_LOCK, SCHEMA_VERSION
+from .account_transfer import (
+    AccountTransferPreview,
+    validate_account_transfer_mappings,
+    validate_prepared_account_transfer,
+)
 from .catalog_revision import catalog_mutation, read_catalog_revision
 
 
@@ -53,6 +59,7 @@ _ACTIONS = {
     "restore": "database_restore",
     "delete": "database_deleted",
     "transfer": "database_interchange_import",
+    "account_transfer": "database_accounts_transferred",
 }
 
 
@@ -103,6 +110,12 @@ class _AdminOperation:
         if (not self.active or not self.used or self.action != "transfer"
                 or self.transfer_backend is not backend or self not in self.issuer._issued_operations):
             raise PermissionDeniedError("Fresh PostgreSQL transfer authorization is required.")
+        self.issuer._require_initiator(self.initiator)
+
+    def require_account_transfer(self):
+        if (not self.active or not self.used or self.action != "account_transfer"
+                or self not in self.issuer._issued_operations):
+            raise PermissionDeniedError("Fresh PostgreSQL account-transfer authorization is required.")
         self.issuer._require_initiator(self.initiator)
 
 
@@ -293,7 +306,9 @@ class PostgreSQLAdministrationService:
         return cursor.fetchone()
 
     def _authenticate(self, operation):
-        admin_db = (operation.database if operation.action in ("test", "save", "select", "backup", "restore", "transfer")
+        admin_db = (operation.database if operation.action in (
+            "test", "save", "select", "backup", "restore", "transfer", "account_transfer",
+        )
                     else "postgres")
         with self._connect(admin_db, operation=operation) as connection, connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
@@ -1047,3 +1062,177 @@ $verify$;
         finally:
             operation.transfer_backend = None
             backend.close()
+
+    @staticmethod
+    def _record_payload(connection, namespace: str, record_id: str, *, lock: bool = False):
+        suffix = " FOR UPDATE" if lock else ""
+        row = connection.execute(
+            "SELECT payload_json FROM domain_records WHERE namespace=%s AND record_id=%s" + suffix,
+            (namespace, record_id),
+        ).fetchone()
+        if row is None:
+            return None
+        value = row[0]
+        return loads(value) if isinstance(value, str) else value
+
+    def _account_transfer_preflight(
+        self, connection, accounts, password_reset_required, *, lock=False,
+    ) -> AccountTransferPreview:
+        names = tuple(str(row.get("username") or "") for row in accounts)
+        errors: list[str] = list(validate_prepared_account_transfer(accounts))
+        keys = [name.casefold() for name in names]
+        if not names or any(not name.strip() for name in names) or len(set(keys)) != len(keys):
+            errors.append("The account-transfer bundle has missing or duplicate usernames.")
+        first = accounts[0] if accounts else {}
+        if first.get("role") != "lord" or first.get("active", True) is False or any(
+            first.get(flag) for flag in ("disabled", "archived", "blocked")
+        ):
+            errors.append("The active local Lord must be the first account in the transfer bundle.")
+
+        lock_suffix = " FOR UPDATE" if lock else ""
+        account_row = connection.execute(
+            "SELECT record_id FROM domain_records WHERE namespace='security' AND record_id='users'" + lock_suffix
+        ).fetchone()
+        if account_row is not None:
+            errors.append("The Shared account catalogue is not empty; account transfer will not overwrite it.")
+        marker = connection.execute(
+            "SELECT key FROM installation WHERE key='initial-lord-created'" + lock_suffix
+        ).fetchone()
+        if marker is not None:
+            errors.append("The Shared first-Lord marker already exists; account transfer is blocked.")
+        active_sessions = int(connection.execute("SELECT COUNT(*) FROM active_sessions").fetchone()[0])
+        leases = int(connection.execute("SELECT COUNT(*) FROM entity_leases").fetchone()[0])
+        if active_sessions or leases:
+            errors.append("The Shared target contains session or lease state; account transfer requires a clean account target.")
+
+        organization_units = self._record_payload(
+            connection, "security", "organization-units", lock=lock,
+        )
+        job_bundles = self._record_payload(connection, "configuration", "job-bundles", lock=lock)
+        errors.extend(validate_account_transfer_mappings(
+            tuple(dict(row) for row in accounts),
+            organization_units=organization_units,
+            job_bundles=job_bundles,
+        ))
+        return AccountTransferPreview(
+            usernames=names,
+            password_reset_required=tuple(password_reset_required),
+            errors=tuple(dict.fromkeys(errors)),
+        )
+
+    def preview_account_transfer(
+        self, accounts, *, database: str, password_reset_required=(), runtime_password: str | None = None,
+    ) -> AccountTransferPreview:
+        """Read-only preview through the configured runtime account."""
+        database = self.validate_database_name(database)
+        resets = tuple(str(name) for name in password_reset_required)
+        try:
+            with self._connect_runtime(database, password=runtime_password) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET TRANSACTION READ ONLY")
+                    cursor.execute("SELECT current_database()")
+                    if cursor.fetchone()[0] != database:
+                        raise ConflictError("The account-transfer preview connected to a different database.")
+                    if self._compatible(connection) is not True:
+                        raise BackendAdminError(
+                            "runtime_schema",
+                            "The selected database is not a compatible ProgTrack target for account transfer.",
+                        )
+                    return self._account_transfer_preflight(
+                        connection, accounts, resets, lock=False,
+                    )
+        except (BackendError, BackendConfigurationValidationError):
+            raise
+        except Exception as error:
+            raise BackendConfigurationError(
+                "Could not preview the Shared account-transfer target. Check the runtime account and database."
+            ) from error
+
+    def transfer_accounts(
+        self, accounts, *, database: str, operation=None, password_reset_required=(),
+        runtime_password: str | None = None,
+    ) -> AccountTransferPreview:
+        """Atomically install the local Lord and selected accounts into an empty Shared catalogue."""
+        database = self.validate_database_name(database)
+        self._consume(operation, "account_transfer", database)
+        operation.require_account_transfer()
+        resets = tuple(str(name) for name in password_reset_required)
+        if not isinstance(accounts, (list, tuple)) or any(not isinstance(row, dict) for row in accounts):
+            raise ValidationError("The account-transfer bundle is invalid.")
+        prepared_accounts = [dict(row) for row in accounts]
+        validation = validate_prepared_account_transfer(prepared_accounts)
+        if validation:
+            raise ValidationError("The account-transfer bundle is invalid: " + " ".join(validation))
+
+        # The fresh backend-admin credentials authorize this one server
+        # operation and prove database ownership. Domain/account tables remain
+        # owned by the configured runtime identity, so writes use that identity
+        # instead of silently relying on database-owner table privileges.
+        with self._connect(database, operation=operation) as authority:
+            with authority.cursor() as cursor:
+                cursor.execute("SET TRANSACTION READ ONLY")
+                self._check_current_target(cursor, operation)
+
+        with self._connect_runtime(database, password=runtime_password) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                self._check_runtime_target(cursor, database, operation.row[0])
+                cursor.execute("SELECT session_user,current_user")
+                if cursor.fetchone() != (self.settings.user, self.settings.user):
+                    raise PermissionDeniedError("The account-transfer writer is not the configured runtime identity.")
+                if self._compatible(connection) is not True:
+                    raise BackendAdminError(
+                        "runtime_schema",
+                        "The selected database is not a compatible ProgTrack target for account transfer.",
+                    )
+                cursor.execute("SELECT pg_try_advisory_xact_lock(%s,%s)", SCHEMA_LOCK)
+                if not cursor.fetchone()[0]:
+                    raise ConflictError("Another account, schema, or import operation is active; retry account transfer.")
+                preview = self._account_transfer_preflight(
+                    connection, prepared_accounts, resets, lock=True,
+                )
+                if not preview.valid:
+                    raise ConflictError("Account transfer was rejected before writing: " + " ".join(preview.errors))
+
+                # Persist the destination's canonical Unit label alongside its
+                # stable Unit ID. Referenced definitions are never modified.
+                units = self._record_payload(connection, "security", "organization-units", lock=True)
+                jobs = self._record_payload(connection, "configuration", "job-bundles", lock=True)
+                mapping_errors = validate_account_transfer_mappings(
+                    tuple(prepared_accounts), organization_units=units, job_bundles=jobs,
+                )
+                if mapping_errors:
+                    raise ConflictError(
+                        "Account transfer mappings changed before writing: " + " ".join(mapping_errors)
+                    )
+
+                now = cursor.execute("SELECT clock_timestamp()").fetchone()[0]
+                cursor.execute(
+                    "INSERT INTO domain_records(namespace,record_id,payload_json,revision,created_at,updated_at) "
+                    "VALUES('security','users',%s::jsonb,1,%s,%s)",
+                    (dumps(prepared_accounts), now, now),
+                )
+                cursor.execute(
+                    "INSERT INTO installation(key,value_json,updated_at) VALUES('initial-lord-created','true'::jsonb,%s)",
+                    (now,),
+                )
+                audit_payload = {
+                    "initiating_progtrack_user": operation.initiator,
+                    "backend_admin": operation.server_login,
+                    "accounts_transferred": list(preview.usernames),
+                    "account_count": len(preview.usernames),
+                    "password_reset_required": list(preview.password_reset_required),
+                    "correlation_id": operation.correlation_id,
+                }
+                cursor.execute(
+                    "INSERT INTO audit_events(event_id,occurred_at,actor_login,category,action,entity_type,entity_id,"
+                    "correlation_id,payload_json) VALUES(%s,%s,%s,'security','account_transfer_imported',"
+                    "'account-transfer','security/users',%s,%s::jsonb)",
+                    (str(uuid.uuid4()), now, operation.initiator, operation.correlation_id, dumps(audit_payload)),
+                )
+                self._require_initiator(operation.initiator)
+                return AccountTransferPreview(
+                    usernames=preview.usernames,
+                    password_reset_required=preview.password_reset_required,
+                    errors=(),
+                )
