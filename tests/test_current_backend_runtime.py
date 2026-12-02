@@ -848,6 +848,46 @@ class CurrentBackendRuntimeTests(unittest.TestCase):
             self.assertEqual([row["document_id"] for row in imported], [managed["document_id"]])
             self.assertEqual(target.documents.payload_path(imported[0]).read_bytes(), document.read_bytes())
 
+    def test_interchange_rechecks_target_without_treating_its_own_prepared_document_as_foreign(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_root = Path(directory) / "source"
+            target_root = Path(directory) / "target"
+            source = ProgTrackBackend(
+                runtime_paths(source_root), acquire_process_lock=False
+            )
+            document = source_root / "source.pdf"
+            document.write_bytes(b"%PDF-1.4\ninterchange target guard\n")
+            source.documents.add(
+                document, owner_type="project", owner_id="target-guard", actor="tester"
+            )
+            package = Path(directory) / "target-guard.ptdb"
+            source.interchange.export_package(package, package_id="target-guard")
+            source.close()
+
+            target = ProgTrackBackend(
+                runtime_paths(target_root, application_root=target_root / "empty-app"),
+                acquire_process_lock=False,
+            )
+            self.addCleanup(target.close)
+            unexpected = target.managed_root / "documents" / "unrelated" / "unrelated.pdf"
+            original_publish = target.documents.operations.publish
+
+            def publish_with_concurrent_payload(*args, **kwargs):
+                attempt = original_publish(*args, **kwargs)
+                unexpected.parent.mkdir(parents=True, exist_ok=True)
+                unexpected.write_bytes(b"independent concurrent content")
+                return attempt
+
+            with patch.object(
+                target.documents.operations, "publish", side_effect=publish_with_concurrent_payload,
+            ):
+                with self.assertRaisesRegex(ConflictError, "empty managed-file target"):
+                    target.interchange.import_package(package)
+
+            self.assertTrue(unexpected.is_file())
+            self.assertEqual(target.records.namespace_names(), [])
+            self.assertEqual(target.documents.list_active(), [])
+
     def test_role_configuration_is_backend_owned(self):
         with tempfile.TemporaryDirectory() as directory:
             backend = self.open_backend(directory)

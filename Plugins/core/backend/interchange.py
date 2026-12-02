@@ -93,18 +93,35 @@ class InterchangeService:
         return getattr(getattr(self.backend, "adapter", None), "dialect", None) == "postgresql"
 
     @contextmanager
-    def _maintenance(self, *, write=False, snapshot=False):
+    def _maintenance(self, *, write=False, snapshot=False, admin_operation=None):
         options = {"snapshot": True} if snapshot else {}
         with self.backend.adapter.transaction(write=write, **options) as connection:
             if not self._is_shared():
                 yield connection
                 return
-            proof = _fetchone(connection, """
-                SELECT pg_has_role(current_user, datdba, 'USAGE') AS authorized
-                FROM pg_database WHERE datname=current_database()
-            """)
-            if proof is None or not proof["authorized"]:
-                raise PermissionDeniedError("Shared interchange requires the PostgreSQL database owner role.")
+            if admin_operation is not None:
+                admin_operation.require_transfer(self.backend)
+                issuer = admin_operation.issuer
+                proof = _fetchone(connection, """
+                    SELECT session_user,current_user,current_database(),
+                           (SELECT oid FROM pg_database WHERE datname=current_database()) AS database_oid
+                """)
+                expected_oid = admin_operation.row[0] if admin_operation.row is not None else None
+                if (proof is None
+                        or proof["session_user"] != issuer.settings.user
+                        or proof["current_user"] != issuer.settings.user
+                        or proof["current_database"] != admin_operation.database
+                        or expected_oid is None or proof["database_oid"] != expected_oid):
+                    raise PermissionDeniedError(
+                        "Authorized interchange writes must use the configured runtime identity on the same target database."
+                    )
+            else:
+                proof = _fetchone(connection, """
+                    SELECT pg_has_role(current_user, datdba, 'USAGE') AS authorized
+                    FROM pg_database WHERE datname=current_database()
+                """)
+                if proof is None or not proof["authorized"]:
+                    raise PermissionDeniedError("Shared interchange requires the PostgreSQL database owner role.")
             if write:
                 lock = _fetchone(connection, "SELECT pg_try_advisory_xact_lock(%s,%s) AS acquired", SCHEMA_LOCK)
                 if not lock["acquired"]:
@@ -326,7 +343,7 @@ class InterchangeService:
         def request():
             if admin_operation is not None:
                 admin_operation.require_transfer(self.backend)
-            with self._maintenance(write=True) as connection:
+            with self._maintenance(write=True, admin_operation=admin_operation) as connection:
                 yield connection, admin_operation.initiator if admin_operation else "interchange"
                 if admin_operation is not None:
                     admin_operation.require_transfer(self.backend)
@@ -372,6 +389,8 @@ class InterchangeService:
                         connection, receipt, package_hash, require_empty,
                         domain_record_keys=domain_record_keys,
                         managed_file_count=len(manifest.get("managed_files", [])),
+                        prepared_import=[(intent, attempt) for intent, attempt in prepared],
+                        actor=actor,
                     ):
                         results = [None] * len(prepared)
                     else:
@@ -403,19 +422,79 @@ class InterchangeService:
             keys.add(key)
         return keys
 
-    def _managed_storage_has_payloads(self):
+    def _managed_storage_has_payloads(self, *, allowed_payloads=()):
+        allowed = {(str(category), str(path)) for category, path in allowed_payloads}
+        found = set()
         for category, child in (("document", "documents"), ("config-asset", "config-assets")):
             if self.managed_files.storage_client is not None:
                 entries = self.managed_files.storage_client.list_entries(child)
             else:
                 entries = storage_entries(self.managed_files._root_for(category))
-            if any(kind in {"file", "unsafe"} for _path, kind in entries):
-                return True
-        return False
+            for path, kind in entries:
+                if kind == "directory":
+                    continue
+                key = (category, str(path))
+                if kind != "file" or key not in allowed:
+                    return True
+                found.add(key)
+        return found != allowed
+
+    def _only_current_import_is_prepared(self, connection, prepared_import, actor):
+        """Allow only this import's verified publication rows during its second empty-target check."""
+        expected_operations = {}
+        expected_attempts = {}
+        allowed_payloads = set()
+        for intent, attempt in prepared_import:
+            if attempt is None:
+                return False
+            operation_id = str(intent["operation_id"])
+            attempt_id = str(attempt["attempt_id"])
+            expected_operations[operation_id] = intent
+            expected_attempts[attempt_id] = (
+                operation_id,
+                str(intent["category"]),
+                str(attempt["final_path"]),
+                str(intent["sha256"]),
+                int(intent["byte_size"]),
+            )
+            allowed_payloads.add((str(intent["category"]), str(attempt["final_path"])))
+
+        if _fetchall(connection, "SELECT document_id FROM managed_files"):
+            return False
+        operation_rows = _fetchall(
+            connection,
+            "SELECT operation_id, state, actor_login, intent_json FROM document_operations",
+        )
+        if len(operation_rows) != len(expected_operations):
+            return False
+        for row in operation_rows:
+            operation_id = str(row["operation_id"])
+            intent = expected_operations.get(operation_id)
+            if (intent is None or row["state"] != "prepared"
+                    or row["actor_login"] != actor
+                    or json.loads(row["intent_json"]) != intent):
+                return False
+
+        attempt_rows = _fetchall(
+            connection,
+            "SELECT attempt_id, operation_id, category, final_path, verified_sha256, "
+            "verified_byte_size FROM document_publish_attempts",
+        )
+        if len(attempt_rows) != len(expected_attempts):
+            return False
+        for row in attempt_rows:
+            expected = expected_attempts.get(str(row["attempt_id"]))
+            actual = (
+                str(row["operation_id"]), str(row["category"]), str(row["final_path"]),
+                str(row["verified_sha256"]), int(row["verified_byte_size"] or 0),
+            )
+            if expected is None or actual != expected:
+                return False
+        return not self._managed_storage_has_payloads(allowed_payloads=allowed_payloads)
 
     def _check_import_target(
         self, connection, receipt, package_hash, require_empty, *,
-        domain_record_keys=(), managed_file_count=0,
+        domain_record_keys=(), managed_file_count=0, prepared_import=None, actor=None,
     ):
         mark = _placeholder(self.backend.adapter)
         previous = _fetchone(connection, f"SELECT value_json FROM installation WHERE key={mark}", (receipt,))
@@ -454,12 +533,20 @@ class InterchangeService:
                 rendered = ", ".join(f"{namespace}/{record_id}" for namespace, record_id in sorted(collisions))
                 raise ConflictError("Interchange target records already exist: " + rendered)
             if managed_file_count:
-                counts = _fetchone(connection, """
-                    SELECT (SELECT COUNT(*) FROM managed_files)
-                         + (SELECT COUNT(*) FROM document_operations)
-                         + (SELECT COUNT(*) FROM document_publish_attempts) AS total
-                """)
-                if int(counts["total"] or 0) or self._managed_storage_has_payloads():
+                if prepared_import is None:
+                    counts = _fetchone(connection, """
+                        SELECT (SELECT COUNT(*) FROM managed_files)
+                             + (SELECT COUNT(*) FROM document_operations)
+                             + (SELECT COUNT(*) FROM document_publish_attempts) AS total
+                    """)
+                    storage_has_payloads = self._managed_storage_has_payloads()
+                    target_has_other_records = bool(int(counts["total"] or 0))
+                else:
+                    target_has_other_records = not self._only_current_import_is_prepared(
+                        connection, prepared_import, actor,
+                    )
+                    storage_has_payloads = False
+                if target_has_other_records or storage_has_payloads:
                     raise ConflictError("Interchange import requires an empty managed-file target.")
         return False
 

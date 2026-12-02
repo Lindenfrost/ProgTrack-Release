@@ -17,6 +17,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox
 
 from Plugins.core.backend.errors import BackendConfigurationError, ConflictError, PermissionDeniedError
+from Plugins.core.backend.catalog_revision import CatalogClockUnavailable, CatalogDirtyError
 from Plugins.core.backend.interchange import InterchangeService
 from Plugins.core.backend.postgresql_admin import BackendAdminError, PostgreSQLAdministrationService
 from Plugins.core.backend_configuration import BackendConfigurationService, PostgreSQLSettings
@@ -86,6 +87,11 @@ class PostgresFixture:
                     self.row = (str(fixture.root),)
                 elif sql.startswith("SELECT revision"):
                     self.row = (3,)
+                elif sql.startswith("CREATE DATABASE "):
+                    database = sql.split('"')[1]
+                    fixture.databases[database] = (11, True)
+                elif sql.startswith("GRANT CREATE ON SCHEMA public TO "):
+                    pass
 
             def fetchone(self):
                 return self.row
@@ -131,6 +137,25 @@ def test_discovery_uses_runtime_credentials_and_read_only_transactions(state):
     assert all(sql.startswith(("SET TRANSACTION READ ONLY", "SELECT ")) for _, _, sql, _ in state.server.sql)
     state.identity.assert_not_called()
     state.audit.assert_not_called()
+
+
+def test_preexisting_dirty_catalog_clock_blocks_create_before_side_effect(state):
+    state.server.dirty = True
+    initial_revision = state.server.revision
+
+    with authorize(state.admin, "create", "created") as operation:
+        with pytest.raises(CatalogDirtyError, match="explicit reconciliation"):
+            state.admin.create_database("created", operation=operation)
+
+    statements = [sql for _, _, sql, _ in state.server.sql]
+    assert not any(sql.startswith(("CREATE DATABASE", "ALTER DATABASE", "DROP DATABASE")) for sql in statements)
+    clock_updates = [sql for sql in statements if sql.startswith("UPDATE progtrack_catalog.database_revision")]
+    assert clock_updates == []
+    assert state.server.revision == initial_revision
+    assert state.server.dirty is True
+    for language in ("en", "de", "it", "ru"):
+        catalog = json.loads((Path(__file__).resolve().parents[1] / f"lang/messages_{language}.json").read_text(encoding="utf-8"))
+        assert catalog["backend.catalog.dirty_mutation"].strip()
 
 
 def test_unscoped_or_forged_calls_never_connect(state):
@@ -306,7 +331,7 @@ def test_auth_failure_privilege_failure_and_revoked_initiator_abort_before_actio
     assert all(sql.startswith(("SELECT", "SET TRANSACTION READ ONLY")) for _, _, sql, _ in state.server.sql)
 
 
-def test_create_initializes_using_same_admin_dsn_and_archive_rechecks_target(state, monkeypatch):
+def test_create_initializes_schema_with_runtime_dsn_and_archive_rechecks_target(state, monkeypatch):
     adapter = Mock()
     adapter.get_installation_value.return_value = None
     adapter_ctor = Mock(return_value=adapter)
@@ -314,11 +339,14 @@ def test_create_initializes_using_same_admin_dsn_and_archive_rechecks_target(sta
     with authorize(state.admin, "create", "created") as op:
         state.admin.create_database("created", operation=op)
     connection = conninfo_to_dict(adapter_ctor.call_args.args[0])
-    assert connection["user"] == "fixture_dba" and connection["dbname"] == "created"
-    assert connection["password"] == "fixture-dba-secret"
+    assert connection["user"] == state.settings.user and connection["dbname"] == "created"
+    assert connection["password"] == "runtime-secret"
     adapter.migrate.assert_called_once()
+    assert callable(adapter.migrate.call_args.kwargs["check_target"])
     adapter.close.assert_called_once()
     assert any(sql == 'CREATE DATABASE "created"' for _, _, sql, _ in state.server.sql)
+    assert any(sql == 'GRANT CREATE ON SCHEMA public TO "runtime"'
+               for _, database, sql, _ in state.server.sql if database == "created")
     with authorize(state.admin, "archive", "selected") as op:
         state.admin.archive_database("selected", operation=op)
     with authorize(state.admin, "archive", "selected") as op:
@@ -378,7 +406,8 @@ def test_transfer_uses_scoped_backend_and_direct_shared_import_denied(state, tmp
     with authorize(state.admin, "transfer", "selected") as grant:
         assert state.admin.migrate_interchange(package, database="selected", operation=grant, storage_root=state.settings.managed_root).valid
     options = conninfo_to_dict(ctor.call_args.kwargs["postgres_dsn"])
-    assert options["dbname"] == "selected" and options["password"] == "fixture-dba-secret"
+    assert options["dbname"] == "selected" and options["user"] == state.settings.user
+    assert options["password"] == "runtime-secret"
     private_backend.interchange.import_package.assert_called_once_with(package, require_empty=True, admin_operation=grant)
     private_backend.close.assert_called_once()
     shared = InterchangeService(SimpleNamespace(adapter=SimpleNamespace(dialect="postgresql")), None)

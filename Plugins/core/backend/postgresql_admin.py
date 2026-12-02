@@ -225,17 +225,18 @@ class PostgreSQLAdministrationService:
             raise BackendConfigurationError(
                 "PostgreSQL administration requires Psycopg 3."
             ) from exc
+        return psycopg.connect(self._runtime_dsn(database, password=password))
+
+    def _runtime_dsn(self, database: str, *, password: str | None = None) -> str:
         runtime_password = password
         if runtime_password is None:
             runtime_password = self._discovery_password or self.configuration.read_password()
-        target = replace(self.settings, database=database)
-        dsn = self.configuration.connection_dsn(
-            target,
+        return self.configuration.connection_dsn(
+            replace(self.settings, database=database),
             password=runtime_password,
             client_key_passphrase=self._client_key_passphrase,
             allow_environment=False,
         )
-        return psycopg.connect(dsn)
 
     @staticmethod
     def _check_runtime_target(cursor, database: str, expected_oid: int) -> None:
@@ -348,7 +349,7 @@ class PostgreSQLAdministrationService:
 
     @classmethod
     def migrate_configured_schema(cls, configuration, *, login, password):
-        """Authenticate a deliberate migration against the configured incompatible target."""
+        """Authorize migration as backend admin and execute DDL as table owner."""
         import psycopg
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
         from psycopg.rows import dict_row, tuple_row
@@ -370,8 +371,8 @@ class PostgreSQLAdministrationService:
                     identity = runtime.execute(
                         "SELECT oid FROM pg_database WHERE datname=current_database()"
                     ).fetchone()
-            options.update(user=login, password=password)
-            with psycopg.connect(make_conninfo(**options), row_factory=dict_row) as connection:
+            admin_options = {**options, "user": login, "password": password}
+            with psycopg.connect(make_conninfo(**admin_options), row_factory=dict_row) as connection:
                 with connection.cursor(row_factory=tuple_row) as cursor:
                     cursor.execute("SELECT session_user, current_user")
                     if cursor.fetchone() != (login, login):
@@ -380,22 +381,33 @@ class PostgreSQLAdministrationService:
                     if not target or target[0] != identity[0] or not target[1] or target[2] or not target[3]:
                         raise PermissionDeniedError("The PostgreSQL target or administrator authority changed.")
                 connected_actor = login
-                connection.commit()
 
-                @contextmanager
-                def transaction(*, write=False):
-                    with connection.transaction():
-                        yield connection
+            maintenance = make_conninfo(**{**admin_options, "dbname": "postgres"})
+            with psycopg.connect(maintenance, autocommit=True) as clock, catalog_mutation(clock, administrator=login):
+                with psycopg.connect(make_conninfo(**options), row_factory=dict_row) as runtime_connection:
+                    @contextmanager
+                    def transaction(*, write=False):
+                        del write
+                        with runtime_connection.transaction():
+                            yield runtime_connection
 
-                def verify_target(active):
-                    with active.cursor(row_factory=tuple_row) as cursor:
-                        cursor.execute("SELECT session_user,current_user,current_database()")
-                        if cursor.fetchone() != (login, login, database) or cls._target(cursor, database) != target:
-                            raise PermissionDeniedError("The PostgreSQL target or administrator authority changed.")
+                    def verify_target(active):
+                        with active.cursor(row_factory=tuple_row) as cursor:
+                            cursor.execute(
+                                "SELECT session_user,current_user,current_database(),oid,datallowconn,datistemplate "
+                                "FROM pg_database WHERE datname=current_database()"
+                            )
+                            actual = cursor.fetchone()
+                            expected = (
+                                options.get("user"), options.get("user"), database,
+                                target[0], target[1], target[2],
+                            )
+                            if actual != expected:
+                                raise PermissionDeniedError(
+                                    "The runtime migration connection no longer matches the authorized database target."
+                                )
 
-                adapter = SimpleNamespace(dialect="postgresql", _schema_transaction=transaction)
-                maintenance = make_conninfo(**{**options, "dbname": "postgres"})
-                with psycopg.connect(maintenance, autocommit=True) as clock, catalog_mutation(clock, administrator=login):
+                    adapter = SimpleNamespace(dialect="postgresql", _schema_transaction=transaction)
                     migrate_core_schema(
                         adapter, admin_actor=login, correlation_id=correlation_id, check_target=verify_target,
                     )
@@ -406,7 +418,9 @@ class PostgreSQLAdministrationService:
             )
             if isinstance(exc, (BackendConfigurationError, PermissionDeniedError)):
                 raise exc from None
-            raise BackendConfigurationError("Schema migration failed. Check server access, TLS and PostgreSQL administrator credentials.") from None
+            raise BackendConfigurationError(
+                "Schema migration failed. Check backend-admin authorization, runtime schema/table privileges, TLS, and target identity."
+            ) from None
 
     def catalog_revision(self):
         """One prompt-free read; no enumeration and no per-database probes."""
@@ -470,7 +484,24 @@ class PostgreSQLAdministrationService:
             self._require_initiator(operation.initiator)
             with self._catalog_action(connection, operation):
                 cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+                operation.row = self._target(cursor, database)
+                if not operation.row or operation.row[2] or not operation.row[3]:
+                    raise BackendAdminError(
+                        "initialization",
+                        "PostgreSQL created the database, but its authorized owner could not be verified.",
+                    )
                 try:
+                    # The runtime role owns ProgTrack tables and applies the
+                    # schema. Database ownership alone does not grant CREATE
+                    # on PostgreSQL 15+ public schemas, so grant only that
+                    # schema capability in this freshly created database.
+                    with self._connect(database, operation=operation) as target, target.cursor() as target_cursor:
+                        self._check_current_target(target_cursor, operation)
+                        target_cursor.execute(
+                            sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(
+                                sql.Identifier(self.settings.user)
+                            )
+                        )
                     self._initialize_target(operation)
                 except Exception:
                     raise BackendAdminError("initialization",
@@ -487,10 +518,25 @@ class PostgreSQLAdministrationService:
         from .adapters import PostgreSQLAdapter
 
         self._require_initiator(operation.initiator)
-        adapter = PostgreSQLAdapter(self._dsn(operation.database, operation),
+        adapter = PostgreSQLAdapter(self._runtime_dsn(operation.database),
                                     min_size=self.settings.pool_min, max_size=self.settings.pool_max)
         try:
-            adapter.migrate()
+            expected_oid = operation.row[0] if operation.row is not None else None
+
+            def verify_runtime_target(connection):
+                row = connection.execute(
+                    "SELECT session_user,current_user,current_database(),"
+                    "(SELECT oid FROM pg_database WHERE datname=current_database()) AS database_oid"
+                ).fetchone()
+                if (row["session_user"] != self.settings.user
+                        or row["current_user"] != self.settings.user
+                        or row["current_database"] != operation.database
+                        or expected_oid is not None and row["database_oid"] != expected_oid):
+                    raise BackendConfigurationError(
+                        "Schema initialization did not connect as the configured runtime identity to the authorized target."
+                    )
+
+            adapter.migrate(check_target=verify_runtime_target)
         finally:
             adapter.close()
 
@@ -1049,7 +1095,7 @@ $verify$;
         paths = replace(self.configuration.paths, profile=BackendProfile.SHARED_POSTGRESQL,
                         database_path=None, managed_root=root, managed_documents=root / "documents",
                         managed_config_assets=root / "config-assets")
-        backend = ProgTrackBackend(paths, postgres_dsn=self._dsn(operation.database, operation),
+        backend = ProgTrackBackend(paths, postgres_dsn=self._runtime_dsn(operation.database),
                                    postgres_pool_min=self.settings.pool_min,
                                    postgres_pool_max=self.settings.pool_max, acquire_process_lock=False,
                                    storage_client=self._target_storage_client(operation.database, root))

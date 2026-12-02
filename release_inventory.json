@@ -1,6 +1,6 @@
 {
   "application_version": "0.3.0",
-  "baseline": "8ab9ed7 plus reviewed Phase 3 candidate worktree changes",
+  "baseline": "main 0db8544cae70 plus the reviewed Phase 3 validation worktree, including backend role/ownership, transfer, catalog-clock, schema-migration, and documentation corrections (2026-11-28)",
   "payload": "ProgTrack.v.0.3.0.py",
   "packaging_sources": [
     "source/launcher/windows/package_release.ps1",

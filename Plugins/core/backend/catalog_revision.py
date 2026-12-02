@@ -23,6 +23,10 @@ class CatalogClockUnavailable(BackendConfigurationError):
     pass
 
 
+class CatalogDirtyError(CatalogClockUnavailable):
+    """A prior interrupted catalog operation needs explicit IT reconciliation."""
+
+
 def read_catalog_revision(connection) -> CatalogRevision:
     with connection.cursor() as cursor:
         cursor.execute(f"SELECT epoch::text, revision, dirty FROM {_TABLE} WHERE singleton")
@@ -37,8 +41,8 @@ def catalog_mutation(connection, *, administrator=None):
     """Publish invalidation before work that may commit outside this connection.
 
     The connection is dedicated and autocommitting. A crash or exception after
-    dirty publication leaves the clock dirty. A new successful mutation or an
-    explicit IT reconciliation can publish a later settled revision.
+    dirty publication leaves the clock dirty. An already-dirty clock blocks
+    every new catalog mutation; only explicit IT reconciliation may settle it.
     """
     if not connection.autocommit:
         raise CatalogClockUnavailable("Catalog writes require a dedicated maintenance connection.")
@@ -54,6 +58,11 @@ def catalog_mutation(connection, *, administrator=None):
             acquired = cursor.fetchone()[0]
             if not acquired:
                 raise CatalogClockUnavailable("Another server catalog operation is in progress.")
+            prior = read_catalog_revision(connection)
+            if prior.dirty:
+                raise CatalogDirtyError(
+                    "The server catalog requires explicit reconciliation before another catalog operation."
+                )
             cursor.execute(f"UPDATE {_TABLE} SET revision=revision+1, dirty=TRUE WHERE singleton")
             if cursor.rowcount != 1:
                 raise CatalogClockUnavailable("The server database catalog revision is unavailable.")

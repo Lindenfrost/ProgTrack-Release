@@ -340,7 +340,11 @@ def _safe_extract_archive(repo: Path, commit: str, destination: Path) -> None:
     with tarfile.open(archive, "r:") as tar:
         for member in tar.getmembers():
             _safe_member_path(destination, member.name)
-        tar.extractall(destination)
+        data_filter = getattr(tarfile, "data_filter", None)
+        if data_filter is None:
+            tar.extractall(destination)
+        else:
+            tar.extractall(destination, filter=data_filter)
 
 
 def _git_commit(repo: Path, requested: str | None) -> str:

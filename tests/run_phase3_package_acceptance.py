@@ -28,9 +28,12 @@ BACKEND_TESTS = (
     "tests/test_phase3_release_package_acceptance.py",
     "tests/test_current_backend_runtime.py",
     "tests/test_backend_schema_bootstrap.py",
+    "tests/test_backend_database_catalog_215_218.py",
+    "tests/test_backend_admin_authorization_219.py",
     "tests/test_phase3_postgresql_management.py",
     "tests/test_audit_logging.py",
     "tests/test_phase3_sessions_220_232.py",
+    "tests/test_account_transfer_339.py",
 )
 
 

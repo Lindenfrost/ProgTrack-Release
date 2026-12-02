@@ -8,10 +8,10 @@ The latest Phase 3 default-suite result is recorded below. Heritage tests remain
 |---|---|---|
 | #48 approved plugin architecture/storage matrix | `run_phase3_package_acceptance.py`; `test_phase3_release_package_acceptance.py` checks both assembled package plugin inventories against the approved matrix | 3A P3A-02: confirm the Windows and Linux package plugin sets; #48's issue-level runtime test remains explicitly not applicable |
 | #49 Linux runtime paths and packaging | `test_linux_release_packaging.py`; `test_linux_source_compatibility_preflight.py`; `test_license_notice_coverage.py` | 3A P3A-02/P3A-03: native Ubuntu package launch and export; record exact Ubuntu release and glibc baseline |
-| #50 backend database, shared data access, leases, audit | `test_current_backend_runtime.py`; `test_backend_schema_bootstrap.py`; `test_phase3_postgresql_management.py`; `test_audit_logging.py`; `test_phase3_sessions_220_232.py`; package mode runs these against each extracted final package and asserts imports/runtime paths resolve inside it | 3A P3A-01, P3A-04 through P3A-09: institution PostgreSQL/TLS, two clients, managed files, and operations from the same final packages |
+| #50 backend database, shared data access, leases, audit | `test_current_backend_runtime.py`; `test_backend_schema_bootstrap.py`; `test_phase3_postgresql_management.py`; `test_audit_logging.py`; `test_phase3_sessions_220_232.py`; `test_backend_admin_authorization_219.py` also verifies a dirty cluster clock blocks catalog DDL before side effects | 3A P3A-01, P3A-04 through P3A-09: institution PostgreSQL/TLS, two clients, managed files, and operations from the same final packages |
 | #156 Core-owned parentage command | `test_heritage_issue_156.py` (Core command boundary; retained in Phase 3). `test_heritage_parentage_command.py` is Heritage-plugin behavior and remains deferred. | 3A P3A-06: shared PostgreSQL transaction with two clients |
 | #214 saved backend-profile restoration | `test_backend_profile_restoration_214.py` | — |
-| #215 PostgreSQL database discovery/dropdown | `test_backend_database_catalog_215_218.py` | — |
+| #215 PostgreSQL database discovery/dropdown | `test_backend_database_catalog_215_218.py`; `test_backend_admin_authorization_219.py::test_preexisting_dirty_catalog_clock_blocks_create_before_side_effect` | 3A P3A-04/P3A-05/P3A-08: real server grants and two-client dialog-open refresh; explicit IT reconciliation after dirty state |
 | #216 password masking | `test_backend_password_mtls_216_217.py` | — |
 | #217 collapsed mTLS group and dynamic dialog layout | `test_backend_password_mtls_216_217.py` | — |
 | #218 compatibility grouping of discovered databases | `test_backend_database_catalog_215_218.py` | — |
@@ -31,6 +31,7 @@ The latest Phase 3 default-suite result is recorded below. Heritage tests remain
 | #326 branded Reports PDF styling | `test_phase2b_branding_pdf_exports.py`; `test_phase2b_branding_positions.py` | 3A P3A-07: review branded PDF from the assembled clients |
 | #327 login-first gate and dump attribution | `test_issue_327_startup_auth_gate.py` | 3A P3A-01/P3A-10; specialist dump attribution is in a separate checklist |
 | #331 select database with separate backend/runtime roles | `test_backend_admin_authorization_219.py`; `test_current_backend_runtime.py` | 3A P3A-01/P3A-05 step 1: progtrack_admin selects while progtrack_app remains the runtime account |
+| #339 separate local account and app-data transfer to Shared | `test_account_transfer_339.py`; `test_backend_admin_authorization_219.py` | 3A P3A-12: fresh local profile, two explicit transfers, same target, source unchanged, and Shared login |
 
 | #337 Linux Mint server setup manual validation | Manual walkthrough of PostgreSQL/TLS/catalog-clock/Samba steps | 3A P3A-11: fresh Mint server and Windows client connection; not a Mint package test |
 ## Execution boundary
@@ -42,20 +43,17 @@ The latest Phase 3 default-suite result is recorded below. Heritage tests remain
 - The separate `python tests/run_phase3_package_acceptance.py` command is a required post-assembly automation gate for #48/#50/#299. It consumes the final archives and sidecars from `Q:\GitHub\Release Packages`; it does not rebuild them. #48 has no additional runtime manual gate because its closed issue explicitly classified that as not applicable.
 - A filename is a coverage pointer, not proof that every issue criterion passed. The final pytest result and any issue-specific external gates are recorded separately.
 
-## Latest automatic execution — 2026-11-26
+## Latest automatic execution — 2026-11-28
 
-- Default command with `QT_QPA_PLATFORM=offscreen`: `python -m pytest -q` — **843 passed, 1 skipped, 299 deselected, 1,003 subtests passed** in 1,450.73 seconds. No warnings or ordinary test failures.
-- The single skip is the final Windows launcher-resource check because no extracted candidate `Launcher.exe` path was configured. Deselects include deferred Heritage tests, package-only checks run by the package runner, and original Qt tests executed through selected subprocess wrappers.
-- The first full attempt exposed a native Qt access violation in test #318 when it ran inside the long-lived suite process. The test passes alone; it is now marked `isolated_qt` and covered by `test_phase3_qt_isolated_core_318_creation.py`. The rerun completed without native crash. This is test-process isolation, not a production-code fix.
-- The replacement Windows and Linux 0.3.0 archives each passed `tests/run_phase3_package_acceptance.py`: **58 tests and 4 subtests per archive**. Their source commit and SHA-256 values are recorded in Manual Retest 3A. Structural validation on Windows is not native Ubuntu acceptance.
-- The package runner compiles with `-W error::SyntaxWarning`; the previous invalid-escape warning is gone. Native Ubuntu, live PostgreSQL/TLS/two-client, and component/license checks remain external Phase 3 gates.
+- Default command with `QT_QPA_PLATFORM=offscreen`: `python -m pytest -q` — **865 passed, 1 skipped, 300 deselected, 1,007 subtests passed** in 1,528.30 seconds. The single skip is the optional candidate-Launcher.exe resource check because the run had no extracted launcher path. Heritage tests remain deferred to Phase 4; deselected tests are not counted as passes. One original Qt test node is deselected and run by the new child-process wrapper `test_phase3_qt_isolated_core_316_role_editors.py`, which passed; the full run exited 0 without a native crash.
+- The full run exposed an #230 interchange regression at the second target-emptiness check. The fix allows only the current import's exact staged files and journal state while still rejecting unrelated files injected after the first check. A dedicated interleaving regression test now covers this.
+- Exact assembled Windows and Linux archives from validation snapshot `12e699a057aafa44df065ab36a6bb59bc66d3ed1` passed **112 tests and 4 subtests per archive**. The Linux archive's 14,198 component-inventory rows match all 14,198 non-inventory regular files by path and byte size; the inventory file is the 14,199th regular file. The runner verified each full archive SHA-256. These Windows-host structural checks do not establish native Ubuntu acceptance. The Linux packager completed with `PYTHONWARNINGS=error::DeprecationWarning`, confirming the prior tar extraction deprecation is fixed.
+- Focused backend/catalog/runtime/account-transfer selection: **55 passed, 12 subtests passed**. Ruff's selected undefined/redefinition/exception/f-string checks and `compileall` passed for changed Python sources; all four locale JSON files parse.
+- Package acceptance compiles with `-W error::SyntaxWarning`; no syntax warning was emitted. Real managed-server grants, live two-client refresh, native Ubuntu, live share, and human review remain external gates.
 
+## Current 0.3.0 candidate packages — 2026-11-28
 
-## Rebuilt candidate packages — 2026-11-27
-
-- Source commit: b346cfee92e46a78823077dd9d2c2d86dc13596b.
-- Windows archive: ProgTrack-0.3.0.zip; SHA-256 c09aa9e51bf89bd600086da2ec4b8fbc63071558eb8a7c99ae09b3e1eaf1e175.
-- Linux archive: ProgTrack-0.3.0-linux-x86_64.tar.gz; SHA-256 e613d2e1f6ed4a540ab1f29f66a497c62045c824e959268fb0c52b7c1f18a3d2.
-- Package acceptance against these exact staged archives: Windows 59 passed, 4 subtests passed in 43.72 seconds; Linux 59 passed, 4 subtests passed in 76.18 seconds.
-- The archives were copied unchanged to Q:\GitHub\Release Packages and E:\Release Packages. These checks are structural/package checks on Windows, not native Ubuntu runtime acceptance.
-- Linux assembly emitted a Python DeprecationWarning for tarfile.extractall at package_linux_release.py:343. The archive completed and passed package acceptance; native Linux and manual checks remain open.
+- Source snapshot: local validation commit `12e699a057aafa44df065ab36a6bb59bc66d3ed1`, parented by `main` at `0db8544cae7099797406f3597c6aa439d5650d75`, tree `187b65e75169a711dedf6759fc4133a1a277b43e`. This synthetic validation snapshot did not move or update a branch ref.
+- Windows `ProgTrack-0.3.0.zip`: SHA-256 `38c1a5134a48b2f6120fa3ab628f8973051c8aff57b709e9179c96ed75bd7a6e`.
+- Linux `ProgTrack-0.3.0-linux-x86_64.tar.gz`: SHA-256 `54adf660e91437132bdee29b9fed2337df561777f7ee361a81d8c28d910db4d6`. Its 14,198 component-inventory rows match all 14,198 non-inventory regular files by path and byte size.
+- Package acceptance against these exact archives: Windows **112 passed and 4 subtests**; Linux **112 passed and 4 subtests**. Their `.sha256` sidecars match the archives, and the exact four files were copied and hash-verified at `E:\Release Packages`. Native Ubuntu and Manual Retest 3A remain open.

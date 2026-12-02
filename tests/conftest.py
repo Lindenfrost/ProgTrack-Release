@@ -96,6 +96,9 @@ def pytest_collection_modifyitems(items) -> None:
                 and item.name == "test_318_new_invalid_missing_birth_cancel_denied_create_and_read_only_stay_safe"):
             item.add_marker(pytest.mark.isolated_qt)
         if (module_name == "test_phase023_core_repair_regressions.py"
+                and item.name == "test_316_seeded_role_editors_unchanged_saves_preserve_all_records_and_rows"):
+            item.add_marker(pytest.mark.isolated_qt)
+        if (module_name == "test_phase023_core_repair_regressions.py"
                 and item.name == "test_309_five_editors_decline_retry_accept_sqlite"):
             item.add_marker(pytest.mark.isolated_qt)
         if module_name == "test_ui_svg_palette_contrast.py":

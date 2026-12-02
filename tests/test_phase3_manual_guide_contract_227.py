@@ -84,6 +84,21 @@ class Phase3ManualGuideContract227Test(unittest.TestCase):
                 self.assertIn("<table", section, f"{language} guide lacks account table")
                 self.assertIn("<ol", section, f"{language} guide lacks ordered client steps")
 
+    def test_all_guides_separate_runtime_schema_privilege_and_account_transfer(self):
+        required = {
+            "en": ("Application-schema privileges:", "does not transfer Master Track users or accounts"),
+            "de": ("Berechtigungen für das Anwendungsschema:", "keine Master-Track-Benutzer oder -Konten"),
+            "it": ("Privilegi dello schema applicativo:", "non trasferisce gli utenti o gli account Master Track"),
+            "ru": ("Права на схему приложения:", "не пользователи и учётные записи Master Track"),
+        }
+        for language, relative_path in GUIDES.items():
+            with self.subTest(language=language):
+                source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn(required[language][0], source)
+                self.assertIn("GRANT USAGE, CREATE ON SCHEMA public TO progtrack_app;", source)
+                self.assertIn(required[language][1], source)
+                self.assertNotIn("GRANT SELECT ON ALL TABLES", source)
+
     def test_each_guide_has_field_by_field_windows_and_ubuntu_example(self):
         field_keys = (
             "backend.profile.postgresql",

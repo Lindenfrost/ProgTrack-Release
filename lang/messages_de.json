@@ -54,6 +54,7 @@
   "backend.catalog.cache_failed": "Letzte Abfrage: {time}. Der lokale Cache konnte nicht gespeichert werden.",
   "backend.catalog.discovery_failed": "Die Datenbankliste konnte nicht geprüft werden. Aktualisieren Sie die Liste erneut.",
   "backend.catalog.clock_required": "Der Katalogstand kann nicht geschrieben werden. Lassen Sie Einrichtung, Rechte und laufende Vorgänge von der Datenbankadministration prüfen.",
+  "backend.catalog.dirty_mutation": "Der Serverkatalog ist nach einem unterbrochenen Vorgang als ungeklärt markiert. Es wurde keine Katalogänderung vorgenommen. Lassen Sie Datenbankliste, ProgTrack-Katalogdaten und verwalteten Speicher von der IT abgleichen, bevor Sie es erneut versuchen.",
   "backend.catalog.group.yes": "Mit ProgTrack kompatibel",
   "backend.catalog.group.no": "Nicht mit ProgTrack kompatibel",
   "backend.catalog.group.unknown": "Kompatibilität unbekannt",

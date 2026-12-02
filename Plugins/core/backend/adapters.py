@@ -388,9 +388,9 @@ class PostgreSQLAdapter:
                 raise
             raise BackendUnavailableError("Cannot connect to the configured Shared PostgreSQL backend.") from None
 
-    def migrate(self) -> None:
+    def migrate(self, *, check_target=None) -> None:
         """Explicit initialization for a new Shared database."""
-        migrate_core_schema(self)
+        migrate_core_schema(self, check_target=check_target)
 
     def require_current_schema(self) -> None:
         require_shared_schema(self)

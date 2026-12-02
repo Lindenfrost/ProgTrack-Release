@@ -30,18 +30,19 @@ The package directory can be overridden for a controlled handoff with
 `$env:PROGTRACK_RELEASE_PACKAGES_DIR`. Do not point it at a staging/build
 directory.
 
-Last recorded complete default run before the release-package acceptance wiring
-(2026-11-23, Windows/Python 3.13, offscreen Qt):
-822 passed, 1 skipped, 289 deselected, 1,040 unittest subtests passed, and 2
-`pypdf` deprecation warnings in 1,375.94 seconds. The single skip is the
-candidate-EXE copyright check; no extracted launcher path was supplied. The
-289 deselected items are not passes: Phase 4 Heritage cases are intentionally
-deferred, while source tests marked `isolated_qt` run in the selected suite
-through subprocess wrappers. That historical result does not include the new
-assembled-package command above; no 0.3.0 release packages were present when
-this wiring was added.
+Latest complete Phase 3 default run (2026-11-28, Windows/Python 3.13, offscreen Qt):
+**865 passed, 1 skipped, 300 deselected, 1,007 unittest subtests passed** in 1,528.30 seconds. The single skip is the candidate-EXE copyright check because no extracted launcher path was configured. Heritage tests remain intentionally deferred to Phase 4; deselected cases are not passes. The additional deselection is the original in-process form of the multi-role Qt test, now exercised by `test_phase3_qt_isolated_core_316_role_editors.py`; the wrapper passed in a child process and the complete suite exited 0 without a native crash.
 
 Automated cross-checks for localized manual section structure (#227) and Windows launcher copyright metadata (#299) are in `test_phase3_manual_guide_contract_227.py` and `test_launcher_windows_copyright_299.py`. To validate an extracted Windows launcher executable, set `PROGTRACK_TEST_WINDOWS_LAUNCHER` to its full path before running the #299 test; native Explorer Details verification remains in Manual Retest 3A.
+
+Issue #339's separate, insert-only Shared account-transfer service contract is
+covered by `test_account_transfer_339.py`. It checks the required first Lord,
+exact Unit mapping, runtime database identity, target emptiness, session/lease
+exclusion, lock arbitration, audit payload, and rollback behavior. Its in-memory
+PostgreSQL protocol fixture does not replace the disposable-cluster or native
+acceptance gates in Manual Retest 3A.
+
+The exact replacement Windows and Linux 0.3.0 candidates from validation snapshot `12e699a057aafa44df065ab36a6bb59bc66d3ed1` passed the package runner with **112 tests and 4 subtests per archive**. For Linux, 14,198 component-inventory rows matched the 14,198 non-inventory regular files in the archive by path and byte size; the inventory itself is the 14,199th regular file. The package runner independently verified each archive SHA-256. These Windows-host checks are not native Ubuntu acceptance. The Linux packager was rebuilt with explicit safe tar extraction and succeeded with `PYTHONWARNINGS=error::DeprecationWarning`.
 
 The default Phase 3 run excludes tests marked `phase4_heritage` and `extended_heritage`. This keeps Heritage Track renderer, layout, cache, and interaction checks with the Phase 4 overhaul while retaining shared Core/backend contracts such as #156. Deselected Heritage tests remain discoverable and are not counted as passing. The Phase 3 completion run is the standard command above; do not run the Heritage suite as part of this gate. Phase 4 can run the marked set explicitly:
 

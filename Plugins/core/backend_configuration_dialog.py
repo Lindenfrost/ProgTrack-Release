@@ -811,7 +811,7 @@ class BackendConfigurationDialog(QDialog):
 
     def _admin_action(self, action, target, execute):
         from .backend.postgresql_admin import BackendAdminError
-        from .backend.catalog_revision import CatalogClockUnavailable
+        from .backend.catalog_revision import CatalogClockUnavailable, CatalogDirtyError
 
         if not target:
             return False, None
@@ -855,6 +855,13 @@ class BackendConfigurationDialog(QDialog):
                 message = self._text(f"backend.admin.error.{error.reason}", str(error))
             elif isinstance(error, (DocumentPublicationError, ManagedStorageUnavailable)):
                 message = document_error(self.messages, error)
+            elif isinstance(error, CatalogDirtyError):
+                message = self._text(
+                    "backend.catalog.dirty_mutation",
+                    "The server catalog is marked dirty after an interrupted operation. "
+                    "No catalog change was made. Ask IT to reconcile the database list, "
+                    "ProgTrack catalog metadata, and managed storage before retrying.",
+                )
             elif isinstance(error, CatalogClockUnavailable):
                 message = self._text("backend.catalog.clock_required", "The server catalog clock cannot be written. Ask the database administrator to verify its setup, permissions, and current operation status.")
             QMessageBox.warning(

@@ -54,6 +54,7 @@
   "backend.catalog.cache_failed": "Ultima ricerca: {time}. Impossibile salvare la cache locale.",
   "backend.catalog.discovery_failed": "Impossibile verificare l’elenco dei database. Aggiorna per riprovare.",
   "backend.catalog.clock_required": "Impossibile scrivere la versione del catalogo. Chiedi all’amministratore di verificare la configurazione, i permessi e le operazioni in corso.",
+  "backend.catalog.dirty_mutation": "Il catalogo del server è contrassegnato come non riconciliato dopo un'operazione interrotta. Non è stata apportata alcuna modifica. Prima di riprovare, chiedi al reparto IT di verificare l'elenco dei database, i metadati ProgTrack e lo spazio di archiviazione gestito.",
   "backend.catalog.group.yes": "Compatibile con ProgTrack",
   "backend.catalog.group.no": "Non compatibile con ProgTrack",
   "backend.catalog.group.unknown": "Compatibilità sconosciuta",

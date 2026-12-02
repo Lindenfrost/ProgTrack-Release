@@ -54,6 +54,7 @@
   "backend.catalog.cache_failed": "Last discovery: {time}. The local cache could not be saved.",
   "backend.catalog.discovery_failed": "The database list could not be verified. Refresh to try again.",
   "backend.catalog.clock_required": "The server catalog clock cannot be written. Ask the database administrator to verify its setup, permissions, and current operation status.",
+  "backend.catalog.dirty_mutation": "The server catalog is marked dirty after an interrupted operation. No catalog change was made. Ask IT to reconcile the database list, ProgTrack catalog metadata, and managed storage before retrying.",
   "backend.catalog.group.yes": "ProgTrack compatible",
   "backend.catalog.group.no": "Not ProgTrack compatible",
   "backend.catalog.group.unknown": "Compatibility unknown",
